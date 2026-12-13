@@ -258,16 +258,20 @@ class ReportTest(unittest.TestCase):
         (self.home / ".gemini" / "skills").mkdir(parents=True)
         (self.home / ".gemini" / "GEMINI.md").write_text("x")
         (self.home / ".gemini" / "antigravity" / "skills").mkdir(parents=True)
-        (self.home / ".gemini" / "config" / "skills").mkdir(parents=True)  # not an auto-loaded folder
+        (self.home / ".gemini" / "config" / "skills").mkdir(parents=True)
+        (self.home / ".gemini" / "config" / "rules").mkdir(parents=True)
+        (self.home / ".gemini" / "config" / "plugins").mkdir(parents=True)
         (self.home / "ws" / ".agents" / "rules").mkdir(parents=True)
         (self.home / "ws" / ".agents" / "hooks.json").write_text("{}")
+        (self.home / "ws" / "AGENTS.md").write_text("# agents")
         r = self.report("--workspace", str(self.home / "ws"))
         self.assertEqual(r["skill_files"], [{"path": "~/.gemini/skills/foo/SKILL.md", "tokens": 10}])
         self.assertEqual(r["artifact_files"], [{"path": "~/brain/task.md", "tokens": 20}])
         self.assertEqual(r["knowledge_files"], [{"path": "~/knowledge/a.md", "tokens": 10}])
         self.assertEqual([s["path"] for s in r["system_files"]],
                          ["~/.gemini/GEMINI.md", "~/.gemini/skills/", "~/.gemini/antigravity/skills/",
-                          ".agents/rules/", ".agents/hooks.json"])
+                          "~/.gemini/config/rules/", "~/.gemini/config/skills/", "~/.gemini/config/plugins/",
+                          "AGENTS.md", ".agents/rules/", ".agents/hooks.json"])
         out = self.run_report("--workspace", str(self.home / "ws"))
         self.assertIn("Knowledge files · /rules\n └ ~/knowledge/a.md: 10 tokens", out)
         self.assertIn("System files · auto-loaded\n └ ~/.gemini/GEMINI.md\n", out)
@@ -307,7 +311,7 @@ class ReportTest(unittest.TestCase):
         r = self.report("--model-catalog", str(catalog))
         self.assertEqual((r["model"], r["limit_tokens"]), ("Gemini 9 Test (High)", 2_000_000))
         self.assertEqual(r["heading"], "Token usage by category")
-        self.assertEqual(r["grid_segments"], [100, 300, 0, 0, 0])
+        self.assertEqual(r["grid_segments"], [100, 300, 0, 0, 0, 0])
         self.assertTrue(r["text"].startswith("└ Context Usage"))
         self.assertIn("Gemini 9 Test (High) · 400/2M tokens", r["text"])
 
@@ -340,6 +344,110 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(lines[2], "Test Model · 300/200.0k tokens")  # stats above the grid
         self.assertTrue(lines[-3].startswith("□"))
 
+    # --- v1.1 enhancements ---
+
+    def test_system_messages_in_grid_segments(self):
+        self.basic_steps()
+        self.db.step(FINISH, metadata=tool_call("b" * 8))
+        self.db.generation([
+            group(1, 100),
+            group(7, 140, ("0: USER_INPUT", 20), ("1: PLANNER_RESPONSE", 40), ("2: GENERIC", 30), ("3: FINISH", 50)),
+        ])
+        r = self.report()
+        self.assertEqual(r["grid_segments"], [100, 20, 40, 30, 0, 50])
+
+    def test_modern_write_and_edit_artifact_detection(self):
+        art_path = str(self.home / "brain" / "plan.md")
+        args = json.dumps({
+            "Path": art_path,
+            "Content": "# Plan",
+            "ArtifactMetadata": {"Summary": "Plan", "UserFacing": True, "RequestFeedback": False},
+        })
+        self.db.step(USER_INPUT, payload_field=P_USER, payload=user_input("make plan"))
+        self.db.step(GENERIC, metadata=f(4, m(f(2, "write_file"), f(3, args))), payload_field=140, payload=f(2, b""))
+        self.db.generation([group(1, 500), group(7, 450, ("0: USER_INPUT", 50), ("1: GENERIC", 400))])
+        r = self.report()
+        self.assertEqual(r["artifact_files"], [{"path": "~/brain/plan.md", "tokens": 400}])
+
+    def test_skill_files_use_exact_chat_tokens_and_mark_compacted(self):
+        old_skill = str(self.home / "skills" / "old" / "SKILL.md")
+        new_skill = str(self.home / "skills" / "new" / "SKILL.md")
+        self.db.step(GENERIC, metadata=f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": old_skill})))),
+                     payload_field=140, payload=f(2, b""))
+        self.db.step(CHECKPOINT, payload_field=P_CHECKPOINT, payload=m(f(1, 0), f(11, 0), f(12, 0), f(4, "Older")))
+        self.db.step(GENERIC, metadata=f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": new_skill})))),
+                     payload_field=140, payload=f(2, b""))
+        self.db.generation([group(1, 500), group(7, 1500, ("1: CHECKPOINT", 300), ("2: GENERIC", 1200))], checkpoint_index=0)
+        r = self.report()
+        self.assertEqual(r["skill_files"], [
+            {"path": "~/skills/old/SKILL.md", "tokens": len(json.dumps({"Path": old_skill})) // 4, "compacted": True},
+            {"path": "~/skills/new/SKILL.md", "tokens": 1200},
+        ])
+
+    def test_api_usage_details_heavy_steps_history_and_burn_rate(self):
+        self.db.step(USER_INPUT, payload_field=P_USER, payload=user_input("hi"))
+        self.db.step(GENERIC, metadata=f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": "/tmp/a.py"})))),
+                     payload_field=140, payload=f(2, b""))
+        self.db.step(PLANNER_RESPONSE, payload_field=P_PLANNER, payload=planner("ok"))
+        # Turn 1: 1000 tokens
+        self.db.generation(
+            [group(1, 500), group(2, 500, ("read_file", 300), ("edit_file", 200)), group(7, 400, ("0: USER_INPUT", 100), ("1: GENERIC", 250), ("2: PLANNER_RESPONSE", 50))],
+            max_context=5000,
+            usage=m(f(2, 200), f(3, 100), f(5, 1800), f(9, 40)),
+        )
+        # Turn 2: 2000 tokens
+        self.db.generation(
+            [
+                group(1, 500, ("identity", 100), ("guidelines", 400)),
+                group(2, 500, ("read_file", 300), ("edit_file", 200)),
+                group(7, 1000, ("0: USER_INPUT", 100), ("1: GENERIC", 850), ("2: PLANNER_RESPONSE", 50)),
+            ],
+            max_context=5000,
+            usage=m(f(2, 200), f(3, 150), f(5, 1800), f(9, 50)),
+        )
+        r = self.report()
+        self.assertEqual(r["budget_pct"], 40.0)
+        self.assertEqual(r["api_usage"]["total_input_tokens"], 2000)
+        self.assertEqual(r["api_usage"]["cache_hit_pct"], 90.0)
+        self.assertEqual(r["api_usage"]["thinking_tokens"], 50)
+        self.assertEqual(r["session_totals"]["turns"], 2)
+        self.assertEqual(r["session_totals"]["output_tokens"], 250)
+        self.assertEqual(r["category_details"]["system_tools"], [{"name": "read_file", "tokens": 300}, {"name": "edit_file", "tokens": 200}])
+        self.assertEqual(r["category_details"]["system_prompt"], [{"name": "guidelines", "tokens": 400}, {"name": "identity", "tokens": 100}])
+        self.assertEqual(r["heavy_steps"][0]["idx"], 1)
+        self.assertEqual(r["heavy_steps"][0]["tool"], "read_file")
+        self.assertEqual(r["heavy_steps"][0]["label"], "a.py")
+        self.assertEqual(r["heavy_steps"][0]["tokens"], 850)
+        self.assertEqual(len(r["history"]), 2)
+        self.assertEqual(r["burn_rate"]["tokens_per_turn"], 600)
+        self.assertEqual(r["burn_rate"]["est_turns_to_budget"], 5)
+
+    def test_worker_mode_and_special_db_path(self):
+        special_dir = self.home / "dir with space #1"
+        special_dir.mkdir()
+        special_db_path = special_dir / "conv #1.db"
+        sdb = ConversationDB(special_db_path)
+        sdb.step(USER_INPUT, payload_field=P_USER, payload=user_input("hello world!"))
+        sdb.generation([group(1, 100), group(7, 50, ("0: USER_INPUT", 50))])
+        sdb.close()
+        self.db.close()
+
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home), PYTHONIOENCODING="utf-8")
+        reqs = "\n".join([
+            json.dumps({"db": str(special_db_path)}),
+            json.dumps({"db": str(self.home / "missing.db")}),
+            json.dumps({"db": str(self.db_path)}),
+        ]) + "\n"
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--worker"],
+            input=reqs, capture_output=True, env=env, text=True, encoding="utf-8", check=True,
+        )
+        lines = [json.loads(l) for l in res.stdout.strip().splitlines()]
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0]["used_tokens"], 150)
+        self.assertEqual(lines[1]["error"], "no-database")
+        self.assertEqual(lines[2]["used_tokens"], 0)
+
 
 class FormatTest(unittest.TestCase):
     def test_model_label(self):
@@ -363,6 +471,18 @@ class FormatTest(unittest.TestCase):
         self.assertEqual(context_report.fmt_tok(1500), "1.5k")
         self.assertEqual(context_report.fmt_tok(1_000_000), "1M")
         self.assertEqual(context_report.fmt_tok(1_250_000), "1.2M")
+
+    def test_shorten_path_windows_case_and_boundary(self):
+        orig_home = Path.home
+        fake_home = Path("C:/Users/Alice")
+        try:
+            Path.home = classmethod(lambda cls: fake_home)
+            self.assertEqual(context_report.shorten_path("file:///c:/Users/Alice/doc.md"), "~/doc.md")
+            self.assertEqual(context_report.shorten_path("file:///c%3A/Users/Alice/doc.md"), "~/doc.md")
+            self.assertEqual(context_report.shorten_path("file:///C:/Users/Alice"), "~")
+            self.assertEqual(context_report.shorten_path("file:///C:/Users/Alice2/doc.md"), "C:/Users/Alice2/doc.md")
+        finally:
+            Path.home = orig_home
 
 
 if __name__ == "__main__":
